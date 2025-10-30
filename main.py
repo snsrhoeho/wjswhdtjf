@@ -1,6 +1,6 @@
 from fastapi import FastAPI, Depends
 from openai import OpenAI
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 from database import SessionLocal, engine
 import models, crud
 from dotenv import load_dotenv
