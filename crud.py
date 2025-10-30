@@ -7,3 +7,4 @@ def save_chat_log(db: Session, user_input: str, response: str) -> ChatLog:
     db.commit()
     db.refresh(log)
     return log
+#git 저장용

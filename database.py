@@ -41,3 +41,4 @@ if __name__ == "__main__":
     from sqlalchemy import text
     with engine.connect() as conn:
         print(conn.execute(text("select version()")).scalar())
+#git 저장용

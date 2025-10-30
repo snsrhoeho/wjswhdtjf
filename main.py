@@ -57,3 +57,5 @@ def generate_response(req: PromptRequest, db: Session = Depends(get_db)):
 @app.get("/health")
 def health_check():
     return {"status": "ok"}
+
+#git 저장용
