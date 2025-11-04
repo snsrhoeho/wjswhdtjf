@@ -58,4 +58,4 @@ def generate_response(req: PromptRequest, db: Session = Depends(get_db)):
 def health_check():
     return {"status": "ok"}
 
-#git 저장용
+#git 저장용!
