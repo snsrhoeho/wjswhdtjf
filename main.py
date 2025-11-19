@@ -1,3 +1,4 @@
+from routers.voice_chat_router import router as voice_chat_router
 from fastapi import FastAPI, Depends
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -41,6 +42,8 @@ def get_db():
         db.close()
 
 app = FastAPI()
+
+app.include_router(voice_chat_router)
 
 # 최초 테이블 생성
 models.Base.metadata.create_all(bind=engine)
