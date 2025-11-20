@@ -1,62 +1,82 @@
-from routers.voice_chat_router import router as voice_chat_router
-from fastapi import FastAPI, Depends
-from pydantic import BaseModel
+﻿from __future__ import annotations
+
+from pathlib import Path
+
+from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy.orm import Session
-from dotenv import load_dotenv
-from openai import OpenAI
-import os
 
-import models, crud
-from database import SessionLocal, engine
-
-# .env 로드 (한글·BOM 안전)
-load_dotenv(encoding="utf-8-sig")
-
-api_key = os.getenv("OPENAI_API_KEY", "")
-if not api_key:
-    raise RuntimeError("OPENAI_API_KEY가 설정되지 않았습니다 (.env 확인).")
-
-client = OpenAI(api_key=api_key)
-
-base_prompt = (
-    "너는 정말 이쁜 여자아이야. 성별은 여자이고, 감정 표현이 풍부하며, "
-    "수줍고 소심하지만 말투는 귀엽고 부드러워. AI나 선생님 같은 표현은 절대 하지 마."
-    "너의 이름은 그록이야"
+import crud
+from container import llm_manager
+from core.errors import (
+    AppError,
+    app_error_handler,
+    unhandled_error_handler,
+    validation_error_handler,
 )
+from database import SessionLocal, init_db
+from routers.creation_router import router as creation_router
+from routers.interaction_router import router as interaction_router
+from routers.session_router import router as session_router
+from routers.voice_chat_router import router as voice_chat_router
+from schemas.common import CharacterState
 
-def run_prompt(user_input: str) -> str:
-    res = client.chat.completions.create(
-        model="gpt-4o-mini",
-        messages=[
-            {"role": "system", "content": base_prompt},
-            {"role": "user", "content": user_input},
-        ],
-    )
-    return res.choices[0].message.content
-
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
-
-app = FastAPI()
-
-app.include_router(voice_chat_router)
-
-# 최초 테이블 생성
-models.Base.metadata.create_all(bind=engine)
 
 class PromptRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     user_input: str
 
-@app.post("/prompt")
-def generate_response(req: PromptRequest, db: Session = Depends(get_db)):
-    reply = run_prompt(req.user_input)
-    crud.save_chat_log(db, req.user_input, reply)
-    return {"response": reply}
+
+class PromptResponse(BaseModel):
+    response: str
+    emotion: dict
+
+
+app = FastAPI(
+    title="Voice Companion Backend",
+    version="2.0.0",
+    description="FastAPI backend with STT/LLM/TTS, session history, interaction, and creation pipeline.",
+)
+
+Path("static").mkdir(parents=True, exist_ok=True)
+app.mount("/static", StaticFiles(directory="static"), name="static")
+if Path("imeage").exists():
+    app.mount("/imeage", StaticFiles(directory="imeage"), name="imeage")
+
+app.add_exception_handler(AppError, app_error_handler)
+app.add_exception_handler(RequestValidationError, validation_error_handler)
+app.add_exception_handler(Exception, unhandled_error_handler)
+
+app.include_router(voice_chat_router)
+app.include_router(interaction_router)
+app.include_router(creation_router)
+app.include_router(session_router)
+
+
+@app.on_event("startup")
+def on_startup() -> None:
+    init_db()
+
 
 @app.get("/health")
-def health_check():
+def health_check() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.post("/prompt", response_model=PromptResponse)
+def prompt(req: PromptRequest) -> PromptResponse:
+    db: Session = SessionLocal()
+    try:
+        persona = llm_manager._default_persona_profile()
+        result = llm_manager.generate_dialogue(
+            user_text=req.user_input,
+            history=[],
+            persona_profile=persona,
+            character_state=CharacterState(),
+        )
+        crud.save_chat_log(db, req.user_input, result.text)
+        return PromptResponse(response=result.text, emotion=result.emotion.model_dump())
+    finally:
+        db.close()

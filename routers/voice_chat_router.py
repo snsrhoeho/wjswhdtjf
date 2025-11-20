@@ -1,108 +1,102 @@
-from fastapi import APIRouter, UploadFile, File, Depends
-from fastapi.responses import FileResponse
+﻿from __future__ import annotations
+
+import json
+from typing import Any
+
+from fastapi import APIRouter, Depends, File, Form, UploadFile
 from sqlalchemy.orm import Session
-from openai import OpenAI
-import uuid
-import os
-from dotenv import load_dotenv
 
-import crud   # DB 저장용
-from database import SessionLocal  # DB 연결용
+from container import llm_manager, session_manager, stt_service, tts_service
+from core.errors import AppError
+from database import get_db
+from schemas.common import CharacterState
+from schemas.voice import VoiceChatResponse
 
-load_dotenv(encoding="utf-8-sig")
-api_key = os.getenv("OPENAI_API_KEY")
+router = APIRouter(tags=["voice-chat"])
 
-router = APIRouter()
-client = OpenAI(api_key=api_key)
 
-# -------------------------
-# 시스템 프롬프트 (그록이 성격)
-# -------------------------
-base_prompt = (
-    "너는 정말 이쁜 여자아이야. 성별은 여자이고, 감정 표현이 풍부하며, "
-    "수줍고 소심하지만 말투는 귀엽고 부드러워. "
-    "AI나 선생님 같은 표현은 절대 하지 마. "
-    "너의 이름은 그록이야."
-)
-
-# mp3 저장 폴더
-OUTPUT_DIR = "static/media/tts"
-os.makedirs(OUTPUT_DIR, exist_ok=True)
-
-# DB 세션 제공
-def get_db():
-    db = SessionLocal()
+def _parse_character_state(raw: str | None) -> CharacterState | None:
+    if not raw:
+        return None
     try:
-        yield db
-    finally:
-        db.close()
+        payload: Any = json.loads(raw)
+        if not isinstance(payload, dict):
+            raise ValueError("character_state must be a JSON object")
+        return CharacterState.model_validate(payload)
+    except Exception as exc:
+        raise AppError(
+            code="INVALID_CHARACTER_STATE",
+            message="character_state must be a valid JSON object",
+            status_code=400,
+            details=str(exc),
+        ) from exc
 
 
-@router.post("/voice_chat")
+@router.post("/api/v1/voice-chat", response_model=VoiceChatResponse)
+@router.post("/voice_chat", response_model=VoiceChatResponse, include_in_schema=False)
 async def voice_chat(
     file: UploadFile = File(...),
-    db: Session = Depends(get_db)
-):
-    """
-    1) STT: 음성 → 텍스트
-    2) LLM: 텍스트 → 응답 생성 (그록이 말투)
-    3) TTS: 응답 텍스트 → mp3 생성
-    4) DB 저장: user_input + answer_text
-    5) mp3 파일 반환
-    """
-
-    # -------------------------
-    # 1) STT 처리
-    # -------------------------
+    session_id: str | None = Form(default=None),
+    persona_id: str | None = Form(default=None),
+    character_state: str | None = Form(default=None),
+    db: Session = Depends(get_db),
+) -> VoiceChatResponse:
+    # 1) UI -> 음성 파일 전송
     audio_bytes = await file.read()
+    if not audio_bytes:
+        raise AppError(code="EMPTY_AUDIO", message="Uploaded audio file is empty", status_code=400)
 
-    stt_result = client.audio.transcriptions.create(
-        model="gpt-4o-mini-transcribe",
-        file=("input_audio.m4a", audio_bytes)
+    # 2) Router -> STT
+    # 3) STT -> text 반환
+    user_text = stt_service.transcribe_audio(file.filename or "input_audio", audio_bytes)
+
+    # 4) Router -> Session Manager -> history load
+    incoming_state = _parse_character_state(character_state)
+    active_session_id = session_manager.ensure_session(
+        db=db,
+        session_id=session_id,
+        persona_id=persona_id,
+        initial_state=incoming_state,
+    )
+    history = session_manager.load_history(db=db, session_id=active_session_id, limit=20)
+
+    if incoming_state is not None:
+        session_manager.update_state(db, active_session_id, incoming_state)
+        current_state = incoming_state
+    else:
+        current_state = session_manager.get_character_state(db=db, session_id=active_session_id)
+
+    active_persona_id = persona_id or session_manager.get_persona_id(db, active_session_id)
+    persona_profile = llm_manager.load_persona_profile(db, active_persona_id)
+
+    # 5) Router -> LLM Manager 호출 (text + history + persona + character_state)
+    # 6) LLM 반환: text + emotion + state_update(optional)
+    llm_output = llm_manager.generate_dialogue(
+        user_text=user_text,
+        history=history,
+        persona_profile=persona_profile,
+        character_state=current_state,
     )
 
-    user_text = stt_result.text
-    print("STT 결과:", user_text)
+    # 7) Router -> TTS
+    # 8) TTS -> audio 생성
+    audio_url = tts_service.synthesize(llm_output.text)
 
-    # -------------------------
-    # 2) LLM 응답 생성
-    # -------------------------
-    gpt_result = client.chat.completions.create(
-        model="gpt-4o-mini",
-        messages=[
-            {"role": "system", "content": base_prompt},
-            {"role": "user", "content": user_text}
-        ]
+    # 9) Session -> history update
+    updated_state = session_manager.update_history(
+        db=db,
+        session_id=active_session_id,
+        user_text=user_text,
+        assistant_text=llm_output.text,
+        emotion=llm_output.emotion,
+        state_update=llm_output.state_update,
     )
 
-    answer_text = gpt_result.choices[0].message.content
-    print("LLM 응답:", answer_text)
-
-    # -------------------------
-    # 3) TTS 변환
-    # -------------------------
-    speech = client.audio.speech.create(
-        model="gpt-4o-mini-tts",
-        voice="alloy",
-        input=answer_text,
-    )
-
-    filename = f"{uuid.uuid4()}.mp3"
-    filepath = os.path.join(OUTPUT_DIR, filename)
-
-    with open(filepath, "wb") as f:
-        f.write(speech.read())
-
-    # -------------------------
-    # 4) DB 자동 저장
-    # -------------------------
-    crud.save_chat_log(db, user_text, answer_text)
-
-    # -------------------------
-    # 5) mp3 파일 반환
-    # -------------------------
-    return FileResponse(
-        filepath,
-        media_type="audio/mpeg",
-        filename="answer.mp3"
+    # 10) UI 반환
+    return VoiceChatResponse(
+        session_id=active_session_id,
+        text=llm_output.text,
+        emotion=llm_output.emotion,
+        audio_url=audio_url,
+        character_state=updated_state,
     )

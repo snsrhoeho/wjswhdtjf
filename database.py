@@ -1,43 +1,105 @@
-# database.py (psycopg3 + 안전 URL 생성)
+﻿from __future__ import annotations
+
 import os
+from typing import Generator
+
 from dotenv import load_dotenv
 from sqlalchemy import create_engine
 from sqlalchemy.engine import URL
-from sqlalchemy.orm import sessionmaker, declarative_base
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session, declarative_base, sessionmaker
 
-# 1) .env 로드 (BOM 안전)
 load_dotenv(encoding="utf-8-sig")
 
-# 2) 인코딩/환경변수 오염 차단
-os.environ["PGCLIENTENCODING"] = "UTF8"
-for k in ["PGHOST", "PGSERVICEFILE", "PGSERVICE", "PGPASSFILE"]:
-    os.environ.pop(k, None)
 
-# 3) 환경값
-USER = os.getenv("DB_USER", "postgres")
-PASSWORD = os.getenv("DB_PASSWORD", "6968")
-HOST = os.getenv("DB_HOST", "localhost")
-PORT = int(os.getenv("DB_PORT", "5432"))
-DB = os.getenv("DB_NAME", "testdb")
+def _build_database_url() -> str:
+    explicit_url = os.getenv("DATABASE_URL")
+    if explicit_url:
+        return explicit_url
 
-# 4) URL 안전 생성 (psycopg3 드라이버 사용)
-url = URL.create(
-    drivername="postgresql+psycopg",
-    username=USER,
-    password=PASSWORD,
-    host=HOST,
-    port=PORT,
-    database=DB,
-    # client_encoding 강제
-    query={"options": "-c client_encoding=UTF8"},
+    use_postgres = (os.getenv("USE_POSTGRES", "0") or "0").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+    if not use_postgres:
+        return "sqlite:///./app.db"
+
+    db_user = os.getenv("DOCKER_DB_USER") or os.getenv("DB_USER")
+    db_password = os.getenv("DOCKER_DB_PASSWORD") or os.getenv("DB_PASSWORD")
+    db_host = os.getenv("DOCKER_DB_HOST") or os.getenv("DB_HOST")
+    db_port = os.getenv("DOCKER_DB_PORT") or os.getenv("DB_PORT")
+    db_name = os.getenv("DOCKER_DB_NAME") or os.getenv("DB_NAME")
+
+    if db_user and db_password and db_host and db_name:
+        return str(
+            URL.create(
+                drivername="postgresql+psycopg",
+                username=db_user,
+                password=db_password,
+                host=db_host,
+                port=int(db_port or 5432),
+                database=db_name,
+            )
+        )
+
+    return "sqlite:///./app.db"
+
+
+DATABASE_URL = _build_database_url()
+
+if DATABASE_URL.startswith("postgresql"):
+    try:
+        import psycopg  # noqa: F401
+    except ModuleNotFoundError:
+        DATABASE_URL = "sqlite:///./app.db"
+
+_is_sqlite = DATABASE_URL.startswith("sqlite")
+
+engine = create_engine(
+    DATABASE_URL,
+    future=True,
+    pool_pre_ping=not _is_sqlite,
+    connect_args={"check_same_thread": False} if _is_sqlite else {},
 )
 
-engine = create_engine(url, pool_pre_ping=True, future=True)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
+
 Base = declarative_base()
 
-# (선택) 단독 실행 테스트
-if __name__ == "__main__":
-    from sqlalchemy import text
-    with engine.connect() as conn:
-        print(conn.execute(text("select version()")).scalar())
+
+def get_db() -> Generator[Session, None, None]:
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def init_db() -> None:
+    import models
+
+    global engine, SessionLocal, DATABASE_URL
+
+    try:
+        models.Base.metadata.create_all(bind=engine)
+    except OperationalError:
+        if DATABASE_URL.startswith("postgresql"):
+            DATABASE_URL = "sqlite:///./app.db"
+            engine = create_engine(
+                DATABASE_URL,
+                future=True,
+                pool_pre_ping=False,
+                connect_args={"check_same_thread": False},
+            )
+            SessionLocal = sessionmaker(
+                bind=engine,
+                autoflush=False,
+                autocommit=False,
+                future=True,
+            )
+            models.Base.metadata.create_all(bind=engine)
+        else:
+            raise
